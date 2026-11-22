@@ -3,7 +3,7 @@ import logging
 import os
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from urllib.parse import urlencode
 
 import discord
@@ -66,6 +66,16 @@ def db():
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS backfilled_media (
+            guild_id INTEGER NOT NULL,
+            media_id TEXT NOT NULL,
+            posted_at TEXT NOT NULL,
+            PRIMARY KEY (guild_id, media_id)
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -107,6 +117,7 @@ def remove_config(guild_id):
     with db() as conn:
         conn.execute("DELETE FROM guild_config WHERE guild_id = ?", (guild_id,))
         conn.execute("DELETE FROM posted_media WHERE guild_id = ?", (guild_id,))
+        conn.execute("DELETE FROM backfilled_media WHERE guild_id = ?", (guild_id,))
         conn.commit()
 
 
@@ -733,6 +744,82 @@ async def sync(interaction: discord.Interaction):
     )
 
 
+@ig.command(name="lastweek", description="Post Instagram feed items from the past 7 days (no mass pings).")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def lastweek(interaction: discord.Interaction):
+    if not interaction.guild_id:
+        return
+    config = get_config(interaction.guild_id)
+    if not config:
+        await interaction.response.send_message(
+            "Run `/instagram setup` first.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    channel = await resolve_channel(
+        interaction.guild_id, int(config["channel_id"])
+    )
+    if not channel:
+        await interaction.followup.send(
+            "Configured channel is unavailable.", ephemeral=True
+        )
+        return
+
+    try:
+        feed = await asyncio.to_thread(fetch_feed)
+    except Exception as exc:
+        await interaction.followup.send(
+            f"Instagram fetch failed: `{type(exc).__name__}: {str(exc)[:540]}`",
+            ephemeral=True,
+        )
+        return
+
+    cutoff = datetime.now(timezone.utc) - timedelta(days=7)
+    recent = [
+        item for item in oldest_first(feed)
+        if (ts := parse_ts(item.get("timestamp"))) is not None
+        and ts >= cutoff
+    ]
+
+    sent = 0
+    skipped = 0
+    for item in recent:
+        media_id = str(item.get("id") or "")
+        if not media_id:
+            continue
+        with db() as conn:
+            already_backfilled = conn.execute(
+                "SELECT 1 FROM backfilled_media WHERE guild_id = ? AND media_id = ?",
+                (interaction.guild_id, media_id),
+            ).fetchone()
+        if already_backfilled:
+            skipped += 1
+            continue
+        try:
+            await channel.send(
+                embed=await make_embed(item, "feed"),
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+            with db() as conn:
+                conn.execute(
+                    "INSERT OR IGNORE INTO backfilled_media (guild_id, media_id, posted_at) VALUES (?, ?, ?)",
+                    (interaction.guild_id, media_id, datetime.now(timezone.utc).isoformat()),
+                )
+                conn.commit()
+            sent += 1
+        except discord.DiscordException:
+            log.exception("Backfill failed for Instagram media %s", media_id)
+            break
+
+    await interaction.followup.send(
+        f"✅ Last 7 days: posted **{sent}** item(s) to {channel.mention}; "
+        f"**{skipped}** previously backfilled skipped. No @everyone pings. "
+        "This includes recent posts, Reels and carousels (not Stories).",
+        ephemeral=True,
+    )
+
+
 @ig.command(name="disconnect", description="Stop Instagram auto-posting.")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def disconnect(interaction: discord.Interaction):
@@ -767,6 +854,7 @@ for command in (
     latest_reel,
     latest_story,
     sync,
+    lastweek,
     disconnect,
 ):
     command.error(command_error)
