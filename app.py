@@ -896,6 +896,17 @@ bot.setup_hook = setup_hook
 # ---------------------------------------------------------------------------
 
 web = Flask(__name__)
+web.config["MAX_CONTENT_LENGTH"] = 16 * 1024
+
+
+@web.after_request
+def secure_public_response(response):
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Content-Security-Policy"] = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'"
+    return response
 PAGE = """
 <!doctype html>
 <html>
