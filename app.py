@@ -3,15 +3,17 @@ import logging
 import os
 import sqlite3
 import threading
+import re
+import time
 from datetime import datetime, timezone, timedelta
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 import discord
 import requests
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-from flask import Flask, render_template_string
+from flask import Flask, render_template_string, jsonify, Response
 
 load_dotenv()
 
@@ -963,6 +965,158 @@ def health():
     }
 
 
+# Public storefront feed — only the account's public reel covers and links.
+PUBLIC_REELS_USERNAME = "hashwear.in"
+PUBLIC_REELS_TTL = 1800
+PUBLIC_REELS_MAX = 20
+PUBLIC_REELS_MAX_IMAGE = 2 * 1024 * 1024
+_public_reels_lock = threading.Lock()
+_public_reels_state = {"updated_at": None, "reels": [], "images": {}}
+
+
+def public_reel_permalink(value):
+    try:
+        url = urlsplit(value)
+        if (url.scheme != "https" or url.hostname not in ("instagram.com", "www.instagram.com")
+                or url.username or url.password or url.port is not None):
+            return None
+        match = re.fullmatch(r"/(?:reel|p)/([A-Za-z0-9_-]+)/?", url.path)
+        if not match:
+            return None
+        return "https://www.instagram.com/reel/" + match.group(1) + "/"
+    except (TypeError, ValueError):
+        return None
+
+
+def public_reel_cover_url(value):
+    try:
+        url = urlsplit(value)
+        host = url.hostname or ""
+        return (url.scheme == "https" and not url.username and not url.password
+                and url.port is None and (host.endswith(".cdninstagram.com")
+                or host.endswith(".fbcdn.net")))
+    except (TypeError, ValueError):
+        return False
+
+
+def fetch_public_reel_metadata():
+    fields = "id,username,media_product_type,thumbnail_url,permalink,timestamp"
+    url = f"{INSTAGRAM_GRAPH_HOST}/{META_API_VERSION}/{INSTAGRAM_USER_ID}/media"
+    params = {"access_token": INSTAGRAM_ACCESS_TOKEN, "fields": fields, "limit": 100}
+    reels = {}
+    for _ in range(8):
+        response = requests.get(url, params=params, timeout=(5, 15), allow_redirects=False)
+        if not response.ok or response.is_redirect:
+            raise RuntimeError("Instagram media request failed")
+        payload = response.json()
+        for item in payload.get("data", []):
+            if str(item.get("username", "")).lower() != PUBLIC_REELS_USERNAME:
+                continue
+            if not is_reel(item):
+                continue
+            media_id = str(item.get("id", ""))
+            permalink = public_reel_permalink(item.get("permalink", ""))
+            cover = item.get("thumbnail_url", "")
+            if not re.fullmatch(r"[0-9]{1,30}", media_id) or not permalink:
+                continue
+            if not public_reel_cover_url(cover):
+                continue
+            reels[media_id] = {
+                "id": media_id, "url": permalink, "cover": cover,
+                "timestamp": item.get("timestamp", ""),
+            }
+        paging = payload.get("paging", {})
+        cursor = paging.get("cursors", {}).get("after")
+        if len(reels) >= PUBLIC_REELS_MAX or not paging.get("next") or not cursor:
+            break
+        params["after"] = cursor
+    return sorted(reels.values(), key=lambda item: item["timestamp"], reverse=True)[:PUBLIC_REELS_MAX]
+
+
+def download_public_reel_cover(url):
+    if not public_reel_cover_url(url):
+        return None
+    with requests.get(url, timeout=(5, 12), stream=True, allow_redirects=False) as response:
+        if response.status_code != 200:
+            return None
+        content_type = response.headers.get("Content-Type", "").split(";")[0].lower()
+        if content_type not in ("image/jpeg", "image/png", "image/webp"):
+            return None
+        data = bytearray()
+        for chunk in response.iter_content(65536):
+            data.extend(chunk)
+            if len(data) > PUBLIC_REELS_MAX_IMAGE:
+                return None
+        valid = ((content_type == "image/jpeg" and data.startswith(b"\xff\xd8\xff"))
+                 or (content_type == "image/png" and data.startswith(b"\x89PNG\r\n\x1a\n"))
+                 or (content_type == "image/webp" and data[:4] == b"RIFF" and data[8:12] == b"WEBP"))
+        return (bytes(data), content_type) if valid else None
+
+
+def refresh_public_reels():
+    items = fetch_public_reel_metadata()
+    with _public_reels_lock:
+        previous = dict(_public_reels_state["images"])
+    images = {}
+    reels = []
+    for item in items:
+        media_id = item["id"]
+        try:
+            image = download_public_reel_cover(item["cover"])
+        except Exception:
+            image = None
+        if not image:
+            image = previous.get(media_id)
+        if not image:
+            continue
+        images[media_id] = image
+        reels.append({
+            "id": media_id, "url": item["url"],
+            "thumbnail": f"/api/public/reels/thumb/{media_id}",
+            "timestamp": item["timestamp"],
+        })
+    if not reels:
+        raise RuntimeError("No usable public reel thumbnails")
+    now = datetime.now(timezone.utc).isoformat()
+    with _public_reels_lock:
+        _public_reels_state.update(updated_at=now, reels=reels, images=images)
+
+
+def run_public_reels_refresh():
+    while True:
+        try:
+            refresh_public_reels()
+        except Exception as exc:
+            log.warning("Public Instagram feed refresh failed: %s", type(exc).__name__)
+        time.sleep(PUBLIC_REELS_TTL)
+
+
+@web.get("/api/public/reels")
+def public_reels_feed():
+    with _public_reels_lock:
+        updated = _public_reels_state["updated_at"]
+        reels = list(_public_reels_state["reels"])
+    response = jsonify({"username": PUBLIC_REELS_USERNAME, "updated_at": updated, "reels": reels})
+    response.status_code = 200 if updated else 503
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Cache-Control"] = "public, max-age=300" if updated else "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@web.get("/api/public/reels/thumb/<media_id>")
+def public_reels_thumb(media_id):
+    with _public_reels_lock:
+        image = _public_reels_state["images"].get(media_id)
+    if not image:
+        return "", 404
+    body, content_type = image
+    response = Response(body, content_type=content_type)
+    response.headers["Cache-Control"] = "public, max-age=1800"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
 def run_web():
     web.run(host="0.0.0.0", port=PORT, use_reloader=False, threaded=True)
 
@@ -986,5 +1140,6 @@ if __name__ == "__main__":
     validate()
     db()
     enable_stories_for_existing_configs()
+    threading.Thread(target=run_public_reels_refresh, daemon=True).start()
     threading.Thread(target=run_web, daemon=True).start()
     bot.run(DISCORD_BOT_TOKEN, log_handler=None)
